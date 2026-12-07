@@ -50,7 +50,7 @@ def _iou(a: Sequence[float], b: Sequence[float]) -> float:
 
 def per_object_identity(gt_data: dict,
                         predictions: Dict[int, List[dict]],
-                        iou_threshold: float = 0.5,
+                        iou_threshold: float = 0.3,
                         roles: Optional[Sequence[str]] = None) -> Dict[str, dict]:
     """Identity statistics per GT object, grouped by role.
 
@@ -149,7 +149,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--run", required=True, help="Run dir containing results/*.txt")
     ap.add_argument("--dataset", default="dataset/rmot3")
-    ap.add_argument("--iou", type=float, default=0.5)
+    ap.add_argument("--iou", type=float, default=0.3,
+                    help="Match IoU; 0.3 as in the paper.")
     ap.add_argument("--role", default="target",
                     help="Role to summarise in the per-sequence table (default: target)")
     a = ap.parse_args()

@@ -132,7 +132,7 @@ def setup_image_symlinks(scenario_info, temp_images_dir):
 # ----------------------------------------------------------------------
 # Prompt-compliance evaluation
 # ----------------------------------------------------------------------
-def run_prompt_compliance_eval(scenario_info, res_folder, iou_threshold=0.5,
+def run_prompt_compliance_eval(scenario_info, res_folder, iou_threshold=0.3,
                                mode="single_target"):
     """
     Run prompt-compliance evaluation for all CARLA scenarios.
@@ -425,6 +425,12 @@ def main():
         choices=["single_target", "all_red_sedans"],
         help="Mode for prompt-compliance evaluation.",
     )
+    ap.add_argument(
+        "--iou_threshold", type=float, default=0.3,
+        help="IoU at which a prediction matches a GT box for SP/SR/DCR. 0.3 is "
+             "the value the ICRA paper and the proposal report (rmot3's targets "
+             "are small, so a 0.5 match penalises box looseness, not grounding).",
+    )
 
     # Query grounding (Week 3) — see eval/query_grounding.py
     ap.add_argument(
@@ -547,6 +553,10 @@ def main():
     print(f"Color filter: {args.use_color_filter}")
     print(f"Spatial filter: {args.use_spatial_filter}")
     print(f"Grounded:  {args.grounded}")
+    print(f"Match IoU: {args.iou_threshold}")
+    # Every argument, so a run's numbers can always be traced to its config.
+    print("Command:   " + " ".join(sys.argv))
+    print("Args:      " + json.dumps(vars(args), sort_keys=True, default=str))
     print(f"Output:    {run_outdir}")
     print(f"{'=' * 60}\n")
 
@@ -651,7 +661,7 @@ def main():
 
     prompt_results = run_prompt_compliance_eval(
         scenario_info, res_dir,
-        iou_threshold=0.5,
+        iou_threshold=args.iou_threshold,
         mode=args.prompt_eval_mode,
     )
 

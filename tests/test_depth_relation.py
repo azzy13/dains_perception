@@ -46,8 +46,18 @@ class FakeTrack:
         self.embedding = None
 
 
-def rels(n1, n2):
+def rels(n1, n2, *, object_centric=False):
+    """Relations of n1 w.r.t. n2.
+
+    ``object_centric=True`` opts into the heading-projection branch of
+    ``_depth_relation``.  It is off by default in the deployed builder
+    (``PREFER_VIEWER_DEPTH = True``) because image-space headings are only 67%
+    reliable under a moving camera (proposal Table 4.11), but the branch is kept
+    as the baseline the ground-plane formulation (RQ4) is compared against.
+    """
     b = SceneGraphBuilder()
+    if object_centric:
+        b.PREFER_VIEWER_DEPTH = False
     return b._compute_relations(n1, n2)
 
 
@@ -64,7 +74,7 @@ def graph(nodes, edges):
 
 
 # --------------------------------------------------------------------------
-# object-centric: the anchor's own heading decides, not camera depth
+# object-centric (opt-in): the anchor's own heading decides, not camera depth
 # --------------------------------------------------------------------------
 
 def test_behind_is_measured_in_the_anchors_frame():
@@ -72,51 +82,79 @@ def test_behind_is_measured_in_the_anchors_frame():
     # nearer the camera, but it trails the bus, so it is 'behind' the bus.
     bus = node(1, 0.5, 0.5, role=ROLE_ANCHOR, heading=(0.0, -1.0))
     trailing = node(2, 0.5, 0.8)
-    assert "behind" in rels(trailing, bus)
+    assert "behind" in rels(trailing, bus, object_centric=True)
 
 
 def test_leading_car_is_in_front_even_though_it_is_further_away():
     bus = node(1, 0.5, 0.5, role=ROLE_ANCHOR, heading=(0.0, -1.0))
     leading = node(2, 0.5, 0.2)          # higher on screen => further from camera
-    assert "in-front-of" in rels(leading, bus)
+    assert "in-front-of" in rels(leading, bus, object_centric=True)
 
 
-def test_the_two_frames_genuinely_disagree():
-    # Same geometry read both ways: this is the sweep's confound in miniature.
-    bus_moving = node(1, 0.5, 0.5, role=ROLE_ANCHOR, heading=(0.0, -1.0))
-    bus_parked = node(1, 0.5, 0.5, role=ROLE_ANCHOR, heading=(0.0, 0.0))
+def test_the_two_frames_agree_when_the_camera_follows_traffic():
+    # Bus driving away from the camera (rmot3's following drone): the car
+    # further up-screen is ahead along the bus's path AND further from the
+    # camera, so both frames say in-front-of.  This is why the viewer-centric
+    # rule reaches 98.2% on rmot3 -- and why that figure says nothing about
+    # other viewpoints.
+    bus_away = node(1, 0.5, 0.5, role=ROLE_ANCHOR, heading=(0.0, -1.0))
     car = node(2, 0.5, 0.2)
-    assert "in-front-of" in rels(car, bus_moving)   # ahead along the bus's path
-    assert "behind" in rels(car, bus_parked)        # further from the camera
+    assert "in-front-of" in rels(car, bus_away, object_centric=True)
+    assert "in-front-of" in rels(car, bus_away)
+
+
+def test_the_two_frames_disagree_for_oncoming_traffic():
+    # Bus driving TOWARD the camera.  The car further up-screen trails the bus,
+    # so it is behind it in the bus's own frame, but the viewer-centric rule
+    # (which assumes a following camera) still calls it in-front-of.  This is
+    # the failure the ground-plane formulation (proposal Sec. 5.1) targets.
+    bus_oncoming = node(1, 0.5, 0.5, role=ROLE_ANCHOR, heading=(0.0, 1.0))
+    car = node(2, 0.5, 0.2)
+    assert "behind" in rels(car, bus_oncoming, object_centric=True)
+    assert "in-front-of" in rels(car, bus_oncoming)
+
+
+def test_deployed_default_ignores_heading():
+    # Pins the deployed configuration: viewer-centric even when a heading
+    # exists.  Changing this changes every rmot3 number in the paper.
+    assert SceneGraphBuilder.PREFER_VIEWER_DEPTH is True
+    bus = node(1, 0.5, 0.5, role=ROLE_ANCHOR, heading=(0.0, 1.0))
+    parked = node(1, 0.5, 0.5, role=ROLE_ANCHOR)
+    for cy in (0.2, 0.8):
+        assert rels(node(2, 0.5, cy), bus) == rels(node(2, 0.5, cy), parked)
 
 
 def test_lateral_heading_uses_the_lateral_axis():
     bus = node(1, 0.5, 0.5, role=ROLE_ANCHOR, heading=(1.0, 0.0))   # driving right
-    assert "in-front-of" in rels(node(2, 0.9, 0.5), bus)
-    assert "behind" in rels(node(2, 0.1, 0.5), bus)
+    assert "in-front-of" in rels(node(2, 0.9, 0.5), bus, object_centric=True)
+    assert "behind" in rels(node(2, 0.1, 0.5), bus, object_centric=True)
 
 
 def test_too_close_to_call_emits_no_depth_label():
     bus = node(1, 0.5, 0.5, role=ROLE_ANCHOR, heading=(0.0, -1.0))
     same = node(2, 0.5, 0.505)
-    assert "behind" not in rels(same, bus)
-    assert "in-front-of" not in rels(same, bus)
+    for oc in (True, False):
+        assert "behind" not in rels(same, bus, object_centric=oc)
+        assert "in-front-of" not in rels(same, bus, object_centric=oc)
 
 
 # --------------------------------------------------------------------------
-# viewer-centric fallback: no heading available (stationary / single frame)
+# viewer-centric (deployed): image row orders the pair along the road
 # --------------------------------------------------------------------------
 
-def test_fallback_orders_by_vertical_position():
+def test_viewer_centric_orders_by_vertical_position():
+    # Assumes a camera that follows traffic: further from the camera (higher
+    # on screen) is AHEAD of the anchor.  The opposite reading
+    # (nearer-as-in-front) was the inverted sign that scored 1.5% on rmot3.
     parked = node(1, 0.5, 0.5, role=ROLE_ANCHOR)
-    assert "behind" in rels(node(2, 0.5, 0.2), parked)
-    assert "in-front-of" in rels(node(2, 0.5, 0.8), parked)
+    assert "in-front-of" in rels(node(2, 0.5, 0.2), parked)
+    assert "behind" in rels(node(2, 0.5, 0.8), parked)
 
 
-def test_fallback_ignores_area_across_classes():
+def test_viewer_centric_ignores_area_across_classes():
     # A car in front of a bus is still the smaller box; size must not veto it.
     bus = node(1, 0.5, 0.4, role=ROLE_ANCHOR, area=0.20)
-    car = node(2, 0.5, 0.9, area=0.005)
+    car = node(2, 0.5, 0.1, area=0.005)
     assert "in-front-of" in rels(car, bus)
 
 
@@ -342,6 +380,7 @@ def test_depth_threshold_is_isotropic():
     # that space over-weights the vertical term by (w/h)^2. On a 16:9 frame a
     # near-perpendicular offset would land the wrong side of the deadband.
     b = SceneGraphBuilder()
+    b.PREFER_VIEWER_DEPTH = False      # the heading projection is what is under test
     b._aspect = 1080 / 1920
 
     ref = node(1, 0.50, 0.50, role=ROLE_ANCHOR, heading=(0.6, -0.8))

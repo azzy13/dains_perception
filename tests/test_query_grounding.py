@@ -227,7 +227,7 @@ class TestSceneGraphRoles:
 
 
 # ---------------------------------------------------------------------------
-# STEP 3 — the scorer's shape (stub: values are not the deliverable)
+# STEP 3 — the scorer: confidence + weight * relation_term
 # ---------------------------------------------------------------------------
 
 class TestScoreCandidates:
@@ -255,19 +255,29 @@ class TestScoreCandidates:
         scores = score_candidates(graph, parse("red car behind the bus"))
         assert len(scores) == graph["num_target_candidates"]
 
-    def test_stub_returns_detector_confidence(self):
-        # TODO(Week 4): this changes when _relation_term is implemented.
+    def test_score_is_confidence_plus_weighted_relation_term(self):
+        # Both candidates sit below the bus, i.e. nearer a following camera, so
+        # the deployed viewer-centric rule puts both behind it: relation term
+        # 1.0, default weight 1.0.
         scores = score_candidates(self._graph(), parse("red car behind the bus"))
+        assert scores == {1: pytest.approx(1.71), 3: pytest.approx(1.55)}
+
+    def test_unsatisfied_relation_leaves_detector_confidence(self):
+        # Neither candidate is in front of the bus: relation term 0.0, so the
+        # score is the detector confidence alone -- lowered, never dropped.
+        scores = score_candidates(self._graph(), parse("red car in front of the bus"))
         assert scores == {1: pytest.approx(0.71), 3: pytest.approx(0.55)}
 
     def test_relation_weight_is_a_multiplier_not_a_filter(self):
-        # Overriding the weight cannot drop a candidate; with the stubbed
-        # relation term at 0.0 it cannot change a score either.
+        # The weight scales the relation term; no value of it drops a candidate.
         graph = self._graph()
         query = parse("red car behind the bus")
-        base = score_candidates(graph, query)
-        assert score_candidates(graph, query, relation_weight=0.0) == base
-        assert score_candidates(graph, query, relation_weight=5.0) == base
+        conf = {1: 0.71, 3: 0.55}
+        for w in (0.0, 1.0, 5.0):
+            scores = score_candidates(graph, query, relation_weight=w)
+            assert set(scores) == {1, 3}
+            for tid, c in conf.items():
+                assert scores[tid] == pytest.approx(c + w * 1.0)
 
     def test_plain_query_still_scores(self):
         # No relation at all: classic MOT, every candidate still gets a weight.
