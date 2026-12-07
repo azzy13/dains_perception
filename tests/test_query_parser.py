@@ -12,6 +12,7 @@ import pytest
 from query_parser import (
     DEFAULT_RELATION_WEIGHT,
     RELATION_KINDS,
+    REGION_SET,
     RELATIONS,
     Query,
     QueryParseError,
@@ -208,9 +209,9 @@ def test_expected_parse(prompt, expected):
 UNKNOWN_CASES = [
     ("car under the bridge", "under"),          # unmapped preposition
     ("cars honking at the truck", "honk"),      # unmapped verb
-    # "in" is only meaningful inside a known phrase; region prompts belong to
-    # SceneGraphMissionFilter, not the query parser.
-    ("cars in the top left", "in"),
+    # "in" carries a relation, a colour ("cars in black") or a region ("cars
+    # in the left).  Anything else it introduces is still a hard error.
+    ("cars in the rain", "in"),
 ]
 
 
@@ -223,6 +224,246 @@ def test_unknown_relation_raises(prompt, surface):
     assert "unknown relation" in msg
     # The message must point at the editable table and the closed vocabulary.
     assert "query_parser.py" in msg
+
+
+# ---------------------------------------------------------------------------
+# Post-modifier colour: "cars in black" is the attribute, not a relation
+# ---------------------------------------------------------------------------
+
+POSTMOD_COLOR_CASES = [
+    ("cars in black", "car", "black"),
+    ("cars in red", "car", "red"),
+    ("vehicles in silver", "vehicle", "silver"),
+    ("cars in white", "car", "white"),
+    ("cars in light color", "car", "light"),
+    ("cars in grey", "car", "gray"),          # normalised like the pre-modifier
+]
+
+
+@pytest.mark.parametrize(
+    "prompt,cls,color", POSTMOD_COLOR_CASES, ids=[c[0] for c in POSTMOD_COLOR_CASES]
+)
+def test_postmodifier_color_is_an_attribute(prompt, cls, color):
+    q = parse(prompt)
+    assert q.target["class"] == cls
+    assert q.target["attrs"]["color"] == color
+    # It is an attribute, so it must not invent a relation or an anchor.
+    assert q.relation is None
+    assert q.anchor is None
+
+
+@pytest.mark.parametrize("color", ["black", "red", "silver", "white"])
+def test_postmodifier_color_matches_premodifier(color):
+    """"cars in black" and "black cars" state the same thing."""
+    assert parse(f"cars in {color}").to_dict() == parse(f"{color} cars").to_dict()
+
+
+def test_premodifier_colour_wins_over_postmodifier():
+    assert parse("red cars in black").target["attrs"]["color"] == "red"
+
+
+@pytest.mark.parametrize("prompt", ["pedestrian in the pants", "people in the pants"])
+def test_non_colour_in_phrase_still_raises(prompt):
+    """A garment is not a schema field -- reject rather than silently drop it."""
+    with pytest.raises(UnknownRelationError):
+        parse(prompt)
+
+
+# ---------------------------------------------------------------------------
+# spaCy mis-tags article-less fragments; the parse must not inherit the damage
+# ---------------------------------------------------------------------------
+
+CLASS_PURITY_CASES = [
+    # prompt,                    class,     color,   relation
+    ("parking cars",             "car",     None,    "stationary"),
+    ("parking vehicles",         "vehicle", None,    "stationary"),
+    ("standing females",         "female",  None,    "stationary"),
+    ("light-color cars",         "car",     "light", None),
+    ("light-color vehicles",     "vehicle", "light", None),
+    ("black moving vehicles",    "vehicle", "black", "moving"),
+    ("red moving vehicles",      "vehicle", "red",   "moving"),
+    ("red turning vehicles",     "vehicle", "red",   "turning"),
+    ("light-color moving cars",  "car",     "light", "moving"),
+]
+
+
+@pytest.mark.parametrize(
+    "prompt,cls,color,rel", CLASS_PURITY_CASES, ids=[c[0] for c in CLASS_PURITY_CASES]
+)
+def test_modifiers_never_leak_into_the_class(prompt, cls, color, rel):
+    """A motion word or an attribute noun is not part of the object class.
+
+    These used to parse to class "parking car" / "color car", which is also
+    what went into the detector caption.
+    """
+    q = parse(prompt)
+    assert q.target["class"] == cls
+    assert (q.target["attrs"] or {}).get("color") == color
+    assert (q.relation or {}).get("name") == rel
+
+
+MISPARSE_CASES = [
+    # "left" is read as the verb *leave*, putting the colour outside the target
+    ("left cars in black",      "car",     "black", "left"),
+    ("left vehicles in silver", "vehicle", "silver", "left"),
+    ("right cars in red",       "car",     "red",   "right"),
+]
+
+
+@pytest.mark.parametrize(
+    "prompt,cls,color,region", MISPARSE_CASES, ids=[c[0] for c in MISPARSE_CASES]
+)
+def test_misparsed_head_does_not_swallow_modifiers(prompt, cls, color, region):
+    q = parse(prompt)
+    assert q.target["class"] == cls
+    assert q.target["attrs"]["color"] == color
+    assert q.target["region"] == region
+
+
+RELCL_CASES = [
+    ("cars which are black",           "color",    "black"),
+    ("vehicles which are black",       "color",    "black"),
+    ("cars which are in light colors", "color",    "light"),
+]
+
+
+@pytest.mark.parametrize(
+    "prompt,key,value", RELCL_CASES, ids=[c[0] for c in RELCL_CASES]
+)
+def test_copular_relative_clause_states_an_attribute(prompt, key, value):
+    """"cars which are black" predicates the same colour as "black cars"."""
+    assert parse(prompt).target["attrs"][key] == value
+
+
+RELCL_RELATION_CASES = [
+    ("cars which are parking",   "stationary"),
+    ("cars which are turning",   "turning"),
+    ("cars which are braking",   "braking"),
+    ("persons who are walking",  "moving"),
+]
+
+
+@pytest.mark.parametrize(
+    "prompt,rel", RELCL_RELATION_CASES, ids=[c[0] for c in RELCL_RELATION_CASES]
+)
+def test_relative_clause_relations_are_found_whatever_the_pos(prompt, rel):
+    assert parse(prompt).relation["name"] == rel
+
+
+def test_gerund_and_relative_clause_agree():
+    """"walking persons" and "persons who are walking" say the same thing."""
+    assert parse("walking persons").to_dict() == parse("persons who are walking").to_dict()
+
+
+UNSUPPORTED_CLAUSES = [
+    "cars which are faster than ours",     # ego-relative speed comparison
+    "vehicles which are slower than ours",
+    "cars which are in the left and turning",
+]
+
+
+@pytest.mark.parametrize("prompt", UNSUPPORTED_CLAUSES)
+def test_unsupported_relative_clause_raises_not_drops(prompt):
+    """These used to parse to a bare "cars" -- the constraint vanished.
+
+    Silently dropping a constraint turns a hard prompt into an easy one and
+    scores the result as a win, which is the failure the guard exists for.
+    """
+    with pytest.raises(UnknownRelationError):
+        parse(prompt)
+
+
+# ---------------------------------------------------------------------------
+# Viewer-relative region: an entity-level field, both word orders
+# ---------------------------------------------------------------------------
+
+REGION_CASES = [
+    ("left cars",                 "left"),
+    ("right vehicles",            "right"),
+    ("cars in the left",          "left"),
+    ("cars in right",             "right"),
+    ("cars in the top left",      "top-left"),
+    ("cars in the bottom right",  "bottom-right"),
+    ("cars in the upper left",    "top-left"),     # alias -> emitted label
+    ("cars which are in the left", "left"),
+]
+
+
+@pytest.mark.parametrize("prompt,region", REGION_CASES, ids=[c[0] for c in REGION_CASES])
+def test_region_is_parsed(prompt, region):
+    assert parse(prompt).target["region"] == region
+
+
+@pytest.mark.parametrize("region", ["left", "right"])
+def test_region_word_order_agrees(region):
+    """"left cars" and "cars in the left" state the same constraint."""
+    assert parse(f"{region} cars").to_dict() == parse(f"cars in the {region}").to_dict()
+
+
+def test_region_combines_with_colour():
+    q = parse("red cars in the left")
+    assert q.target["attrs"]["color"] == "red"
+    assert q.target["region"] == "left"
+
+
+def test_region_is_absent_when_the_prompt_has_none():
+    """The field is omitted, not None -- prompts without a region are
+    byte-identical to what the Week-3 contract already pinned."""
+    assert "region" not in parse("the red sedan behind the bus").target
+    assert "region" not in parse("cars").target
+
+
+def test_region_vocabulary_matches_the_scene_graph():
+    """A parsed region must be comparable to ``node["region"]``."""
+    from scene_graph import _SPATIAL_KEYWORDS
+    assert set(REGION_SET) == set(_SPATIAL_KEYWORDS)
+
+
+def test_region_axis_order_follows_the_scene_graph_label():
+    """``_region_label`` emits "<vertical>-<horizontal>"; never "left-top"."""
+    assert parse("cars in the left top").target["region"] == "top-left"
+
+
+EGO_HEADING_CASES = [
+    ("cars with the counter direction of ours",  "counter_direction"),
+    ("vehicles with the same direction of ours", "same_direction"),
+    ("cars in the counter direction",            "counter_direction"),
+]
+
+
+@pytest.mark.parametrize(
+    "prompt,rel", EGO_HEADING_CASES, ids=[c[0] for c in EGO_HEADING_CASES]
+)
+def test_preposition_introducing_a_matched_phrase_is_not_an_error(prompt, rel):
+    """The relation was found; the "with"/"in" that introduces it is not an
+    unknown relation.  These used to match the phrase and then raise on the
+    preposition, throwing away a successful parse."""
+    q = parse(prompt)
+    assert q.relation["name"] == rel
+    assert q.notes and "ego-relative" in q.notes[0]
+
+
+def test_region_survives_an_ego_relative_relation():
+    q = parse("left cars in the counter direction of ours")
+    assert q.target["region"] == "left"
+    assert q.relation["name"] == "counter_direction"
+
+
+@pytest.mark.parametrize("prompt", [
+    "cars in front of the camera",
+    "cars in front of ours",
+    "vehicles in front of the camera",
+])
+def test_the_camera_is_the_ego_viewpoint_not_an_anchor_object(prompt):
+    """"the camera" and "ours" name the same thing: the ego viewpoint.
+
+    Parsing "the camera" as an anchor of class "camera" claimed an object
+    anchor that no detector emits and that no tracker can supply.
+    """
+    q = parse(prompt)
+    assert q.anchor is None
+    assert q.relation["name"] == "in_front_of"
+    assert q.notes and "ego" in q.notes[0]
 
 
 def test_empty_prompt_raises():

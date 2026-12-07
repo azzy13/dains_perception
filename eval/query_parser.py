@@ -47,7 +47,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 # Single-source the color vocabulary from the scene graph so the parser and the
 # LAB color classifier can never drift apart.
-from scene_graph import _COLOR_KEYWORDS
+from scene_graph import _COLOR_KEYWORDS, _SPATIAL_KEYWORDS
 
 
 # ---------------------------------------------------------------------------
@@ -212,6 +212,9 @@ VERB_RELATIONS: Dict[str, str] = {
     "park":     "stationary",
     "stop":     "stationary",
     "wait":     "stationary",
+    "walk":     "moving",
+    "run":      "moving",
+    "stand":    "stationary",
 }
 
 #: Adjective / participle modifier -> canonical relation ("*moving* cars").
@@ -225,7 +228,24 @@ MODIFIER_RELATIONS: Dict[str, str] = {
     "braking":    "braking",
     "turning":    "turning",
     "oncoming":   "counter_direction",
+    # Gerunds spaCy tags as NOUN/compound on article-less fragments
+    # ("parking cars"), where neither the verb nor the amod path fires.
+    "parking":    "stationary",
+    "standing":   "stationary",
+    "stopping":   "stationary",
+    "waiting":    "stationary",
+    "walking":    "moving",
+    "running":    "moving",
+    "driving":    "moving",
+    "following":  "following",
+    "leading":    "leading",
+    "approaching": "approaching",
+    "overtaking": "overtaking",
 }
+
+#: Nouns that describe an attribute *category* rather than the object itself.
+#: "light-color cars" is a light-coloured car, not a "color car".
+_ATTRIBUTE_NOUNS = frozenset({"color", "colour", "colors", "colours"})
 
 
 # ---------------------------------------------------------------------------
@@ -235,6 +255,44 @@ MODIFIER_RELATIONS: Dict[str, str] = {
 #: Colors recognised in prompts.  Sourced from the scene graph's LAB classifier
 #: vocabulary so a parsed color is always comparable to ``node["color"]``.
 COLOR_SET = frozenset(_COLOR_KEYWORDS)
+
+#: Viewer-relative image regions.  Sourced from the scene graph's spatial
+#: keyword table so a parsed region is always comparable to ``node["region"]``,
+#: which ``SceneGraphBuilder._region_label`` emits as "<vertical>-<horizontal>".
+REGION_SET = frozenset(_SPATIAL_KEYWORDS)
+
+#: Surface form -> the label ``_region_label`` actually emits.
+REGION_ALIASES: Dict[str, str] = {
+    "upper": "top",
+    "lower": "bottom",
+}
+
+#: Which axis each region word constrains, so "top left" joins in the same
+#: order ``_region_label`` uses and never produces "left-top".
+_REGION_AXIS: Dict[str, str] = {
+    "top": "v", "bottom": "v",
+    "left": "h", "right": "h", "center": "h",
+}
+
+
+def _canonical_region(words) -> Optional[str]:
+    """Join region words into the scene graph's own label format.
+
+    ``["left"] -> "left"``; ``["top", "left"] -> "top-left"``.  A prompt may
+    constrain one axis or both; matching a one-axis region against a two-axis
+    node label is the consumer's job, not the parser's.
+    """
+    axes: Dict[str, str] = {}
+    for word in words:
+        canon = REGION_ALIASES.get(word, word)
+        axis = _REGION_AXIS.get(canon)
+        if axis is None:
+            return None
+        axes.setdefault(axis, canon)
+    if not axes:
+        return None
+    return "-".join(axes[a] for a in ("v", "h") if a in axes)
+
 
 #: Size words normalised onto ``SceneGraphBuilder._size_label`` outputs.
 SIZE_ALIASES: Dict[str, str] = {
@@ -254,6 +312,11 @@ SIZE_ALIASES: Dict[str, str] = {
 EGO_TOKENS = frozenset({
     "us", "we", "our", "ours", "ourselves", "me", "my", "mine", "i",
     "ego", "self",
+    # The sensor itself is the ego viewpoint, not a tracked candidate:
+    # "cars in front of the camera" says the same thing as "cars in front of
+    # ours", and was previously parsed as an anchor on an object of class
+    # "camera" that no detector will ever emit.
+    "camera", "cam", "viewer", "vehicle_ego",
 })
 
 #: Determiners/quantifiers that carry no discriminative signal.
@@ -391,15 +454,14 @@ def _entity_from_chunk(chunk, skip: frozenset = frozenset()) -> Dict[str, Any]:
     attrs: Dict[str, Any] = {}
     class_parts: List[str] = []
     other: List[str] = []
+    regions: List[str] = []
 
-    for tok in root.children:
-        if tok.i >= root.i:
-            continue  # only pre-modifiers describe the head noun
+    for tok in _premodifiers(chunk):
         if tok.i in skip or tok.is_punct:
             continue
         low = tok.lower_
 
-        if low in _STOP_MODIFIERS:
+        if low in _STOP_MODIFIERS or tok.dep_ == "det":
             continue
 
         if tok.dep_ == "nummod":
@@ -415,17 +477,42 @@ def _entity_from_chunk(chunk, skip: frozenset = frozenset()) -> Dict[str, Any]:
         if low in SIZE_ALIASES:
             attrs["size"] = SIZE_ALIASES[low]
             continue
+        if low in REGION_SET:
+            regions.append(low)
+            continue
+
+        # "light-color cars": the category noun is not part of the class, and
+        # the colour that qualifies it hangs off the noun, not off the head.
+        if tok.lemma_.lower() in _ATTRIBUTE_NOUNS or low in _ATTRIBUTE_NOUNS:
+            for kid in tok.children:
+                if kid.lower_ in COLOR_SET:
+                    attrs.setdefault(
+                        "color", "gray" if kid.lower_ == "grey" else kid.lower_
+                    )
+                elif kid.lower_ in SIZE_ALIASES:
+                    attrs.setdefault("size", SIZE_ALIASES[kid.lower_])
+            continue
+
+        # A relation word left over after one was already claimed ("moving
+        # turning vehicles") describes the object; it must never become class.
+        if _relation_from_modifier(tok) is not None:
+            other.append(low)
+            continue
+
         if tok.dep_ == "compound":
             class_parts.append(low)
             continue
-        if tok.dep_ == "amod":
-            other.append(low)  # surface form: "damaged", not the lemma "damage"
+        other.append(low)  # surface form: "damaged", not the lemma "damage"
 
     if other:
         attrs["other"] = other
 
     class_parts.append(root.lemma_.lower())
-    return {"class": " ".join(class_parts), "attrs": attrs}
+    entity: Dict[str, Any] = {"class": " ".join(class_parts), "attrs": attrs}
+    region = _canonical_region(regions)
+    if region is not None:
+        entity["region"] = region  # omitted entirely when the prompt has none
+    return entity
 
 
 _WORD_NUMBERS = {
@@ -468,64 +555,304 @@ def _find_verb_relation(doc, target_chunk):
     root = target_chunk.root
     candidates = []
 
-    # "car [following] the truck" — acl/relcl/advcl child of the target
+    # "car [following] the truck" — acl/relcl/advcl child of the target.
+    # POS is not tested: spaCy tags the gerund in "cars which are parking" a
+    # NOUN, and a pos_-gated scan let it through with no relation at all.
     for tok in root.children:
-        if tok.pos_ in ("VERB", "AUX") and tok.dep_ in ("acl", "relcl", "advcl"):
+        if tok.dep_ in ("acl", "relcl", "advcl"):
             candidates.append(tok)
     # "[braking] cars" — target is the object of a gerund head
     if root.head is not root and root.head.pos_ == "VERB" and root.dep_ in ("dobj", "nsubj"):
         candidates.append(root.head)
 
     for tok in candidates:
-        name = VERB_RELATIONS.get(tok.lemma_.lower())
+        name = _relation_from_modifier(tok)
         if name is not None:
             return name, tok
     return None
+
+
+def _misparsed_head(root):
+    """The token spaCy made the head of the target, which is really a modifier.
+
+    Refer-KITTI prompts are article-less lowercase fragments, which the parser
+    routinely mis-tags: in "left cars in black" it reads "left" as the ROOT verb
+    *leave* with "cars" as its object, and hangs "in black" off that verb.  The
+    target chunk is then just "cars" and both "left" and "black" fall outside
+    every check -- a silent drop, which is worse than a rejection.
+
+    Returns the offending head token, or None when the parse is sane.
+    """
+    if root.dep_ not in ("dobj", "nsubj"):
+        return None
+    head = root.head
+    if head is root or head.i >= root.i:
+        return None
+    if head.pos_ not in ("VERB", "NOUN", "ADJ", "AUX"):
+        return None
+    return head
+
+
+def _premodifiers(target_chunk):
+    """Every token that modifies the target head, however spaCy tagged it.
+
+    Pre-modifier children of the head, plus a ``_misparsed_head`` if there is
+    one.  Order is left-to-right so the surface reading is preserved.
+    """
+    root = target_chunk.root
+    # The whole left subtree, not just direct children: in "red moving
+    # vehicles" spaCy hangs "red" off "moving" rather than off the head, so a
+    # children-only scan loses the colour.
+    toks = [t for t in root.subtree if t.i < root.i and not t.is_punct]
+    head = _misparsed_head(root)
+    if head is not None:
+        toks.append(head)
+        toks.extend(t for t in head.subtree
+                    if t.i < root.i and t is not root and not t.is_punct
+                    and t.dep_ != "prep" and root not in list(t.subtree))
+    return sorted(set(toks), key=lambda t: t.i)
+
+
+def _relation_from_modifier(tok) -> Optional[str]:
+    """Look a single modifier token up in the relation lexicons, POS-free."""
+    return (MODIFIER_RELATIONS.get(tok.lower_)
+            or MODIFIER_RELATIONS.get(tok.lemma_.lower())
+            or VERB_RELATIONS.get(tok.lemma_.lower()))
 
 
 def _find_modifier_relation(target_chunk):
     """Map an adjectival/participial pre-modifier onto a relation.
 
     Returns (relation_name, token) or None.  Handles "moving cars",
-    "stationary car", "parked cars".
+    "stationary car", "parked cars", and the gerunds spaCy tags as compound
+    nouns ("parking cars"), which the old ``dep_ == "amod"`` test missed --
+    those were being absorbed into the class as "parking car" instead.
     """
-    root = target_chunk.root
-    for tok in root.children:
-        if tok.i >= root.i or tok.dep_ != "amod":
-            continue
-        name = MODIFIER_RELATIONS.get(tok.lower_) or MODIFIER_RELATIONS.get(tok.lemma_.lower())
+    for tok in _premodifiers(target_chunk):
+        name = _relation_from_modifier(tok)
         if name is not None:
             return name, tok
     return None
 
 
-def _check_unmapped(doc, target_chunk, consumed: set) -> None:
-    """Raise UnknownRelationError for relational modifiers of the target we
-    could not map to the closed vocabulary.
+_COLOR_NOUNS = frozenset({"color", "colour"})
+_RELATIVE_PRONOUNS = frozenset({"which", "that", "who", "whom"})
+
+
+def _color_from_prep(tok) -> Optional[Tuple[str, set]]:
+    """Read a post-modifier ``in <colour>`` as the attribute it plainly is.
+
+    "cars in black" states the same thing as "black cars", which already
+    parses; the only difference is that the colour follows the head noun
+    instead of preceding it.  Both surface forms fill ``attrs["color"]``, so
+    accepting this one adds no field to the Week-3 schema.
+
+    Returns ``(colour, token indices consumed)``, or ``None`` when the phrase
+    is anything other than a bare colour -- "pedestrian in the pants" names a
+    garment the schema cannot hold, and must still raise rather than be
+    silently dropped.
+    """
+    if tok.lower_ != "in":
+        return None
+
+    colour: Optional[str] = None
+    consumed = {tok.i}
+
+    for child in tok.children:
+        if child.dep_ == "det" or child.is_punct:
+            consumed.add(child.i)
+            continue
+        if child.lower_ in COLOR_SET:            # "cars in black"
+            colour = child.lower_
+            consumed.add(child.i)
+            continue
+        if child.lemma_.lower() in _COLOR_NOUNS:  # "cars in light color"
+            consumed.add(child.i)
+            for grand in child.children:
+                if grand.dep_ == "det" or grand.is_punct:
+                    consumed.add(grand.i)
+                elif grand.lower_ in COLOR_SET:
+                    colour = grand.lower_
+                    consumed.add(grand.i)
+                else:
+                    return None
+            continue
+        return None  # not a colour phrase -- leave it to the caller to reject
+
+    if colour is None:
+        return None
+    return ("gray" if colour == "grey" else colour), consumed
+
+
+def _attrs_from_relcl(tok) -> Optional[Tuple[Dict[str, Any], set]]:
+    """Read a copular relative clause as the attribute it states.
+
+    "cars which are black" and "cars which are in light colors" predicate a
+    colour of the target, exactly as "black cars" does.  spaCy tags the copula
+    AUX, so the VERB check below never fired and the colour was silently lost.
+
+    Returns ``(attrs, consumed indices)``, or None when the clause says
+    something the schema cannot hold.
+    """
+    if tok.lemma_.lower() != "be":
+        return None
+
+    attrs: Dict[str, Any] = {}
+    consumed = {tok.i}
+    for child in tok.children:
+        if child.dep_ in ("nsubj", "nsubjpass") and child.lower_ in _RELATIVE_PRONOUNS:
+            consumed.add(child.i)
+            continue
+        if child.dep_ == "acomp":                      # "which are black"
+            if child.lower_ in COLOR_SET:
+                attrs["color"] = "gray" if child.lower_ == "grey" else child.lower_
+                consumed.add(child.i)
+                continue
+            if child.lower_ in SIZE_ALIASES:
+                attrs["size"] = SIZE_ALIASES[child.lower_]
+                consumed.add(child.i)
+                continue
+            return None
+        if child.dep_ == "prep":                       # "which are in light colors"
+            found = _color_from_prep(child)
+            if found is not None:
+                colour, idxs = found
+                attrs["color"] = colour
+                consumed.update(idxs)
+                continue
+            found = _region_from_prep(child)            # "which are in the left"
+            if found is not None:
+                region, idxs = found
+                attrs["region"] = region
+                consumed.update(idxs)
+                continue
+            return None
+        return None
+
+    if not attrs:
+        return None
+    return attrs, consumed
+
+
+def _region_from_prep(tok) -> Optional[Tuple[str, set]]:
+    """Read a post-modifier ``in the left`` as a viewer-relative region.
+
+    The same constraint as the pre-modifier "left cars"; only the word order
+    differs.  Returns ``(region, consumed indices)`` or None.
+    """
+    if tok.lower_ not in ("in", "on", "at", "to"):
+        return None
+
+    words: List[str] = []
+    consumed = {tok.i}
+
+    def walk(node) -> bool:
+        for child in node.children:
+            if child.dep_ == "det" or child.is_punct:
+                consumed.add(child.i)
+                continue
+            if child.lower_ in REGION_SET:
+                words.append(child.lower_)
+                consumed.add(child.i)
+                if not walk(child):
+                    return False
+                continue
+            return False
+        return True
+
+    if not walk(tok) or not words:
+        return None
+
+    # spaCy mis-parses "cars in the top left": it makes "left" the sentence
+    # ROOT and leaves only "top" under the preposition.  Pick up region words
+    # that continue the phrase in surface order, which the tree has lost.
+    doc = tok.doc
+    i = max(consumed) + 1
+    while i < len(doc):
+        nxt = doc[i]
+        if nxt.is_punct or nxt.dep_ == "det":
+            consumed.add(nxt.i)
+            i += 1
+            continue
+        if nxt.lower_ in REGION_SET:
+            words.append(nxt.lower_)
+            consumed.add(nxt.i)
+            i += 1
+            continue
+        break
+
+    region = _canonical_region(words)
+    if region is None:
+        return None
+    return region, consumed
+
+
+def _check_unmapped(doc, target_chunk, consumed: set) -> Dict[str, Any]:
+    """Fold post-modifiers we can represent into attributes; raise on the rest.
+
+    Returns the attributes harvested this way (currently only ``color``).
+    Raises UnknownRelationError for relational modifiers of the target that
+    map to neither the closed relation vocabulary nor an attribute.
 
     Deliberately narrow: only tokens that modify the *target* are validated.
     A preposition buried inside the anchor phrase ("... the bus at the corner")
     is left alone rather than rejecting an otherwise-good parse.
     """
     root = target_chunk.root
+    extra: Dict[str, Any] = {}
 
-    for tok in root.children:
+    # Prepositions hang off the mis-tagged head in "left cars in black", not
+    # off the target, so they must be validated too or the colour is dropped.
+    scan = list(root.children)
+    misparsed = _misparsed_head(root)
+    if misparsed is not None:
+        scan.extend(t for t in misparsed.children if t is not root)
+
+    for tok in scan:
         if tok.i in consumed:
             continue
+        # A preposition that merely introduces an already-matched relation
+        # phrase ("cars *with* the counter direction of ours") is accounted
+        # for: the relation was found, so rejecting it here would throw away
+        # a successful parse.
+        if any(d.i in consumed for d in tok.subtree):
+            continue
         if tok.dep_ == "prep" and tok.pos_ == "ADP":
+            found = _color_from_prep(tok)
+            if found is not None:
+                colour, idxs = found
+                extra["color"] = colour
+                consumed.update(idxs)
+                continue
+            found = _region_from_prep(tok)
+            if found is not None:
+                region, idxs = found
+                extra["region"] = region
+                consumed.update(idxs)
+                continue
             raise UnknownRelationError(
                 f"unknown relation: preposition '{tok.text}' in "
                 f"'{doc.text}' maps to no canonical relation. "
                 f"Add it to PHRASE_RELATIONS in query_parser.py, or use one of: "
                 f"{', '.join(sorted(RELATIONS))}."
             )
-        if tok.pos_ == "VERB" and tok.dep_ in ("acl", "relcl", "advcl"):
+        if tok.dep_ in ("acl", "relcl", "advcl"):
+            found = _attrs_from_relcl(tok)
+            if found is not None:
+                relcl_attrs, idxs = found
+                for key, value in relcl_attrs.items():
+                    extra.setdefault(key, value)
+                consumed.update(idxs)
+                continue
+        if tok.pos_ in ("VERB", "AUX") and tok.dep_ in ("acl", "relcl", "advcl"):
             raise UnknownRelationError(
                 f"unknown relation: verb '{tok.lemma_}' in "
                 f"'{doc.text}' maps to no canonical relation. "
                 f"Add it to VERB_RELATIONS in query_parser.py, or use one of: "
                 f"{', '.join(sorted(RELATIONS))}."
             )
+
+    return extra
 
 
 def _find_anchor(doc, chunks, target_chunk, after_idx, verb_token):
@@ -614,9 +941,14 @@ def parse(prompt: str, weight: Optional[float] = None) -> Query:
 
     # Anything relational left on the target that we could not map is an error,
     # not a guess.
-    _check_unmapped(doc, target_chunk, consumed)
+    postmod_attrs = _check_unmapped(doc, target_chunk, consumed)
 
     target = _entity_from_chunk(target_chunk, skip=frozenset(consumed))
+    for key, value in postmod_attrs.items():
+        if key == "region":
+            target.setdefault("region", value)  # entity-level, not an attr
+        else:
+            target["attrs"].setdefault(key, value)  # a pre-modifier wins
 
     if relation_name is None:
         return Query(target=target, anchor=None, relation=None, text=text)

@@ -16,6 +16,14 @@ CPU-only; 2 needs a GPU.
 | `exp8_signs.py` | is it a sign error, and is the geometry recoverable? | flip → 97.3% correct; 3D bound 99.2% |
 | `exp9_heading.py` | is image-space heading a valid proxy for travel direction? | no — 50% aligned, 37% opposed |
 | `exp10_egomotion.py` | does ego-motion compensation rescue it? | 50% → 63% aligned; still loses to 97.3% |
+| `exp13_gmc_heading.py` | does the GMC affine recover the heading? | 48% → 73% aligned, median error 69° → 12° |
+| `exp14_gmc_relation.py` | is a good heading enough for the relation? | 44.8% → 66.3%; viewer-centric still 97.3% |
+| `exp15_referkitti_color.py` | does the colour fix carry to real footage? | red yes (17.6→52.9%), black **regressed** 82.8→43.8% — reverted |
+| `exp16_chromatic_fraction.py` | can a pixel-fraction test separate them? | no — KITTI black 18.3% vs red 30.7% |
+| `exp17_referkitti_parse.py` | how much of Refer-KITTI can be grounded? | **0%** has an object anchor + relation; 94% parsed |
+| `exp18_idswitch_cause.py` | what causes the id switches CMC leaves? | gap 65%, occlusion 23%, avoidable **0%** |
+| `exp19_noise_source.py` | what are the extra emissions with fuse off? | spurious 32%, distractor 30%, confuser only 1.2% |
+| `exp20_noise_colour.py` | can colour reject them? | targets 100% red vs distractors 14.7% |
 
 `exp2_thresh.py` takes a sequence name, e.g. `python3 eval/experiments/rmot3/exp2_thresh.py cfg04_behind`.
 

@@ -373,12 +373,16 @@ They coincide when only one expression is scored.
   `"none"`). `referring_mode` is now `{none, threshold}` throughout.
 
 - **The Week-3 grounded path does not apply to most of this benchmark.** Of the
-  215 distinct Refer-KITTI sentences, the query parser accepts 110 and raises
-  `UnknownRelationError` on 105 — the region prompts (`"cars in the left"`),
-  which belong to `SceneGraphMissionFilter`, not the parser. Of the 110 that do
+  215 distinct Refer-KITTI sentences, the query parser accepts **202** and raises
+  `UnknownRelationError` on 13 (ego-relative speed, a garment, `horizon
+  direction`, a conjunction, possession — see `rmot3_findings.md`). It used to
+  accept only 110; the 105 rejections were *not* all region prompts, and 44 of
+  the sentences it accepted were being silently corrupted. Of the 202 that now
   parse, almost all are plain or unary (`"moving cars"`, `"turning vehicles"`);
-  only the `"... in front of the camera"` family produces a binary anchor, and
-  that anchor is the ego vehicle, which is not a tracked candidate. So
+  only the `"... in front of {the camera, ours}"` family carries a binary
+  relation at all, and in all four cases the anchor resolves to the ego
+  viewpoint (`anchor=None`, flagged in `Query.notes`), which is not a tracked
+  candidate. **No sentence in the benchmark anchors on another object.** So
   `score_candidates` would return 0.0 for the relation term throughout and
   `select_answers` would pass every candidate through. Running Refer-KITTI
   `--grounded` would measure the plain path with extra machinery attached, so

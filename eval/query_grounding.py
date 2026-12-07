@@ -426,11 +426,76 @@ def relation_holds(frame_graph: Dict[str, Any], query) -> Optional[set]:
     }
 
 
+# Colours the classifier and the parser may name differently for the same paint.
+_COLOUR_EQUIV = {
+    "white": {"white", "light"},
+    "light": {"light", "white"},
+    "black": {"black", "dark"},
+    "dark": {"dark", "black"},
+    "grey": {"grey", "gray", "silver"},
+    "gray": {"gray", "grey", "silver"},
+    "silver": {"silver", "gray", "grey"},
+    "purple": {"purple", "violet"},
+    "violet": {"violet", "purple"},
+}
+
+
+def _colour_matches(observed: str, wanted: str) -> bool:
+    return observed == wanted or observed in _COLOUR_EQUIV.get(wanted, {wanted})
+
+
+def attributes_hold(frame_graph: Dict[str, Any], query) -> Optional[set]:
+    """Track IDs whose observed colour is consistent with the query's target.
+
+    Same contract as ``relation_holds``: ``None`` means "cannot be judged" and
+    must not silence the output, while a set — possibly empty — is a real
+    answer.
+
+    Why this exists: ``score_candidates`` reads ``appearance_term`` off the
+    node's *detector confidence*, so the colour the prompt actually asked for
+    was never consulted anywhere in the grounded path.  Measured on rmot3's
+    unambiguous sequences, that let a lot of noise through: of the emitted
+    target candidates, 100% of true targets were classified red, against 14.7%
+    of other traffic, 34.8% of boxes matching no GT object at all, and 0% of
+    buses.  Gating on colour therefore removes most of the noise while keeping
+    every true target, and unlike a box-area gate it is size-independent — so
+    it does not throw away the small distant targets that are the hardest part
+    of this dataset.
+
+    It does not touch the confuser, which is a colour-matched decoy by
+    construction; that is the relation's job.  The two gates are complementary.
+
+    A node whose colour is unknown is kept: absence of evidence is not evidence
+    against, and the classifier abstains exactly where the crop is too small or
+    too dark to judge.
+    """
+    want = ((query.target or {}).get("attrs") or {}).get("color")
+    if not want:
+        return None
+    want = str(want).lower()
+
+    judged = False
+    keep: set = set()
+    for node in frame_graph.get("nodes", []):
+        if node.get("role", ROLE_TARGET) != ROLE_TARGET:
+            continue
+        tid = int(node["track_id"])
+        observed = node.get("color")
+        if not observed or str(observed).lower() in ("unknown", "none"):
+            keep.add(tid)          # no opinion about this candidate
+            continue
+        judged = True
+        if _colour_matches(str(observed).lower(), want):
+            keep.add(tid)
+    return keep if judged else None
+
+
 def select_answers(
     candidates: Sequence,
     frame_graph: Dict[str, Any],
     query,
     scores: Optional[Dict[int, float]] = None,
+    attribute_gate: bool = True,
 ) -> List:
     """Which of the emitted candidates actually answer the prompt.
 
@@ -467,9 +532,17 @@ def select_answers(
     """
     holds = relation_holds(frame_graph, query)
     if holds is None:
-        return list(candidates)
+        selected = list(candidates)
+    else:
+        selected = [t for t in candidates if int(t.track_id) in holds]
 
-    selected = [t for t in candidates if int(t.track_id) in holds]
+    # Colour gate, applied whether or not the relation could be judged: a plain
+    # prompt still said "red", and the relation having no opinion is no reason
+    # to emit a grey car for it.  See attributes_hold.
+    if attribute_gate:
+        attrs = attributes_hold(frame_graph, query)
+        if attrs is not None:
+            selected = [t for t in selected if int(t.track_id) in attrs]
 
     count = ((query.target or {}).get("attrs") or {}).get("count")
     if count and scores is not None and len(selected) > count:
